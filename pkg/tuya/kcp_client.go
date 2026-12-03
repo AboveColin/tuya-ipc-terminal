@@ -37,17 +37,20 @@ type TuyaKCPClient struct {
 	stopChan   chan struct{}
 
 	// KCP media-start state
-	handshakeComplete bool
-	handshakePackets  [][]byte
-	handshakeRTO      time.Duration
-	nextHandshakeSend time.Time
-	lastAckTime       time.Time
-	cameraPassword    string
-	localKey          string
-	ice               DirectICEParams
-	iceControlling    bool
-	iceTiebreaker     uint64
-	channels          map[uint32]*kcpReceiveChannel
+	handshakeComplete   bool
+	handshakePackets    [][]byte
+	handshakeRTO        time.Duration
+	nextHandshakeSend   time.Time
+	lastAckTime         time.Time
+	cameraPassword      string
+	localKey            string
+	ice                 DirectICEParams
+	iceControlling      bool
+	iceTiebreaker       uint64
+	channels            map[uint32]*kcpReceiveChannel
+	sendChannels        map[uint32]*kcpSendChannel
+	controlRequestCount uint32
+	talkRequestID       uint32
 
 	// Philips video IMM timestamps are microseconds, while RTSP advertises the
 	// standard 90 kHz video clock. Keep an unwrapped converter so the camera's
@@ -377,19 +380,11 @@ func (c *TuyaKCPClient) performHandshake() error {
 }
 
 func (c *TuyaKCPClient) buildEncryptedPush(conv, sn, ts uint32, plaintext []byte) ([]byte, error) {
-	iv := make([]byte, aes.BlockSize)
-	if _, err := rand.Read(iv); err != nil {
-		return nil, fmt.Errorf("generate CBC IV: %w", err)
+	encrypted, err := c.encryptSegment(plaintext)
+	if err != nil {
+		return nil, err
 	}
-	padLen := aes.BlockSize - len(plaintext)%aes.BlockSize
-	padded := make([]byte, len(plaintext)+padLen)
-	copy(padded, plaintext)
-	for i := len(plaintext); i < len(padded); i++ {
-		padded[i] = byte(padLen)
-	}
-	ciphertext := make([]byte, len(padded))
-	cipher.NewCBCEncrypter(c.block, iv).CryptBlocks(ciphertext, padded)
-	return c.buildAuthenticatedPacket(conv, 0x51, 0, 512, ts, sn, 0, append(iv, ciphertext...)), nil
+	return c.buildAuthenticatedPacket(conv, kcpCommandPush, 0, kcpAdvertisedWindow, ts, sn, 0, encrypted), nil
 }
 
 func (c *TuyaKCPClient) buildAuthenticatedPacket(conv uint32, cmd, frg byte, wnd uint16, ts, sn, una uint32, payload []byte) []byte {
@@ -475,6 +470,7 @@ func (c *TuyaKCPClient) readLoop() {
 		if err := c.retransmitMediaStart(); err != nil && !isTransientUDPError(err) {
 			core.Logger.Trace().Err(err).Msg("KCP media-start retransmit failed")
 		}
+		c.retransmitUnacknowledgedSegments()
 
 		// A short deadline provides a flush cadence for ICE consent freshness even
 		// while the camera is between media frames.
@@ -547,6 +543,11 @@ func (c *TuyaKCPClient) processPacket(data []byte) {
 		}
 		payload := segment[24 : 24+payloadLen]
 		offset += 24 + payloadLen
+		if cmd == kcpCommandAcknowledge {
+			c.acknowledgeSentSegments(conv, &sn, una)
+		} else {
+			c.acknowledgeSentSegments(conv, nil, una)
+		}
 
 		switch cmd {
 		case 0x51: // PUSH

@@ -20,6 +20,8 @@ import (
 	"github.com/pion/rtp"
 )
 
+const onvifBackchannelFeatureTag = "www.onvif.org/ver20/backchannel"
+
 type RTSPRequest struct {
 	Method  string
 	URL     string
@@ -287,7 +289,7 @@ func (s *RTSPServer) handleOptions(client *RTSPClient, request *RTSPRequest) {
 
 func (s *RTSPServer) handleDescribe(client *RTSPClient, request *RTSPRequest) {
 	// Generate SDP for the camera stream
-	sdp := s.generateSDP(client.stream.camera, request.URL)
+	sdp := s.generateSDP(client.stream.camera, request.URL, requestsBackchannel(request))
 
 	headers := map[string]string{
 		"CSeq":          strconv.Itoa(request.CSeq),
@@ -513,7 +515,18 @@ func (s *RTSPServer) handleUnsupportedMethod(client *RTSPClient, request *RTSPRe
 	sendRTSPResponse(client.conn, 501, "Not Implemented", headers, "")
 }
 
-func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string) string {
+// requestsBackchannel reports whether the client asked for the ONVIF audio
+// backchannel (ONVIF Streaming Specification, section 5.3.1).
+func requestsBackchannel(request *RTSPRequest) bool {
+	for name, value := range request.Headers {
+		if strings.EqualFold(name, "Require") && strings.Contains(value, onvifBackchannelFeatureTag) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string, clientRequestedBackchannel bool) string {
 	sdp := "v=0\r\n"
 	sdp += fmt.Sprintf("o=- %d %d IN IP4 0.0.0.0\r\n", time.Now().Unix(), time.Now().Unix())
 	sdp += "s=Tuya Camera Stream\r\n"
@@ -607,6 +620,14 @@ func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string) str
 	backchannelAudio := ""
 	if !tuya.IsHardcodedDevice(camera.DeviceID) {
 		backchannelAudio = audioSdp
+	} else if clientRequestedBackchannel {
+		// The Philips speaker takes G.711 mu-law, whatever the camera's own
+		// audio is. A client that did not ask for the backchannel keeps the
+		// two tracks it had before.
+		backchannelAudio = "m=audio 0 RTP/AVP 0\r\n"
+		backchannelAudio += "a=rtpmap:0 PCMU/8000\r\n"
+	}
+	if backchannelAudio != "" {
 		backchannelAudio += fmt.Sprintf("a=control:%s/backchannel\r\n", baseURL)
 		backchannelAudio += "a=sendonly\r\n"
 	}
