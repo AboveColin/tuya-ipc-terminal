@@ -37,17 +37,20 @@ type TuyaKCPClient struct {
 	stopChan   chan struct{}
 
 	// KCP media-start state
-	handshakeComplete bool
-	handshakePackets  [][]byte
-	handshakeRTO      time.Duration
-	nextHandshakeSend time.Time
-	lastAckTime       time.Time
-	cameraPassword    string
-	localKey          string
-	ice               DirectICEParams
-	iceControlling    bool
-	iceTiebreaker     uint64
-	channels          map[uint32]*kcpReceiveChannel
+	handshakeComplete   bool
+	handshakePackets    [][]byte
+	handshakeRTO        time.Duration
+	nextHandshakeSend   time.Time
+	lastAckTime         time.Time
+	cameraPassword      string
+	localKey            string
+	ice                 DirectICEParams
+	iceControlling      bool
+	iceTiebreaker       uint64
+	channels            map[uint32]*kcpReceiveChannel
+	sendChannels        map[uint32]*kcpSendChannel
+	controlRequestCount uint32
+	talkRequestID       uint32
 
 	// Philips video IMM timestamps are microseconds, while RTSP advertises the
 	// standard 90 kHz video clock. Keep an unwrapped converter so the camera's
@@ -57,6 +60,7 @@ type TuyaKCPClient struct {
 	videoTimestampRaw         uint32
 	videoTimestampRTP         uint32
 	videoTimestampRemainder   uint64
+	nextAudioSequenceNumber   uint16
 
 	// Callbacks
 	OnVideoData func(data []byte)
@@ -377,19 +381,11 @@ func (c *TuyaKCPClient) performHandshake() error {
 }
 
 func (c *TuyaKCPClient) buildEncryptedPush(conv, sn, ts uint32, plaintext []byte) ([]byte, error) {
-	iv := make([]byte, aes.BlockSize)
-	if _, err := rand.Read(iv); err != nil {
-		return nil, fmt.Errorf("generate CBC IV: %w", err)
+	encrypted, err := c.encryptSegment(plaintext)
+	if err != nil {
+		return nil, err
 	}
-	padLen := aes.BlockSize - len(plaintext)%aes.BlockSize
-	padded := make([]byte, len(plaintext)+padLen)
-	copy(padded, plaintext)
-	for i := len(plaintext); i < len(padded); i++ {
-		padded[i] = byte(padLen)
-	}
-	ciphertext := make([]byte, len(padded))
-	cipher.NewCBCEncrypter(c.block, iv).CryptBlocks(ciphertext, padded)
-	return c.buildAuthenticatedPacket(conv, 0x51, 0, 512, ts, sn, 0, append(iv, ciphertext...)), nil
+	return c.buildAuthenticatedPacket(conv, kcpCommandPush, 0, kcpAdvertisedWindow, ts, sn, 0, encrypted), nil
 }
 
 func (c *TuyaKCPClient) buildAuthenticatedPacket(conv uint32, cmd, frg byte, wnd uint16, ts, sn, una uint32, payload []byte) []byte {
@@ -475,6 +471,7 @@ func (c *TuyaKCPClient) readLoop() {
 		if err := c.retransmitMediaStart(); err != nil && !isTransientUDPError(err) {
 			core.Logger.Trace().Err(err).Msg("KCP media-start retransmit failed")
 		}
+		c.retransmitUnacknowledgedSegments()
 
 		// A short deadline provides a flush cadence for ICE consent freshness even
 		// while the camera is between media frames.
@@ -547,6 +544,11 @@ func (c *TuyaKCPClient) processPacket(data []byte) {
 		}
 		payload := segment[24 : 24+payloadLen]
 		offset += 24 + payloadLen
+		if cmd == kcpCommandAcknowledge {
+			c.acknowledgeSentSegments(conv, &sn, una)
+		} else {
+			c.acknowledgeSentSegments(conv, nil, una)
+		}
 
 		switch cmd {
 		case 0x51: // PUSH
@@ -615,6 +617,11 @@ func (c *TuyaKCPClient) receivePush(conv uint32, frg byte, ts, sn uint32, encryp
 	return nil
 }
 
+const (
+	rtpPayloadTypePCMA        = 8
+	pcmaSamplesPerMillisecond = 8
+)
+
 func (c *TuyaKCPClient) handleMediaMessage(conv uint32, message []byte) {
 	if conv == 0 { // media-start/control replies are authenticated but not media
 		if len(message) >= 20 {
@@ -654,17 +661,18 @@ func (c *TuyaKCPClient) handleMediaMessage(conv uint32, message []byte) {
 			c.OnVideoRTP(packet)
 		}
 	case 2:
-		// PATH-A downstream audio is raw 16 kHz mono S16LE (conv=2), not
-		// G.711. RTP L16 uses signed 16-bit network byte order, so convert each
-		// sample at the RTSP boundary and advertise a dynamic payload type.
-		packet.PayloadType = 97
-		// Philips audio uses a 4 kHz IMM timestamp clock. L16/16000 requires a
-		// 16 kHz RTP clock, so scale it by four (uint32 arithmetic preserves
-		// normal RTP rollover semantics).
-		packet.Timestamp *= 4
-		for i := 0; i+1 < len(packet.Payload); i += 2 {
-			packet.Payload[i], packet.Payload[i+1] = packet.Payload[i+1], packet.Payload[i]
-		}
+		// The camera sends G.711 A-law at 8 kHz: payload type 8 and 256 bytes
+		// per packet, with a timestamp in milliseconds that advances 32 per
+		// packet (577 of 577 steps in three sessions, 2026-12-03). RTP counts
+		// PCMA/8000 in samples, so the timestamp is scaled by 8.
+		packet.PayloadType = rtpPayloadTypePCMA
+		packet.Timestamp *= pcmaSamplesPerMillisecond
+		// The camera's own sequence number does not count packets: in two of
+		// those three sessions it kept one value for up to 256 packets in a
+		// row. The bridge numbers the audio packets itself. KCP delivers them
+		// in order and without gaps.
+		packet.SequenceNumber = c.nextAudioSequenceNumber
+		c.nextAudioSequenceNumber++
 		if c.OnAudioRTP != nil {
 			c.OnAudioRTP(packet)
 		}

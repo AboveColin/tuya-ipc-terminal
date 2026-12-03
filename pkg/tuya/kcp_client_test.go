@@ -238,31 +238,40 @@ func TestParseIMMMediaFrame(t *testing.T) {
 	}
 }
 
-func TestDownstreamAudioConvertsS16LEToRTPNetworkOrder(t *testing.T) {
+func TestDownstreamAudioIsForwardedAsPCMA(t *testing.T) {
 	client := &TuyaKCPClient{}
-	var got *rtp.Packet
+	var forwarded []*rtp.Packet
 	client.OnAudioRTP = func(packet *rtp.Packet) {
-		got = packet
+		forwarded = append(forwarded, packet)
 	}
 
-	header := make([]byte, 12)
-	header[0] = 0x80
-	header[1] = 99
-	binary.BigEndian.PutUint32(header[4:8], 32)
-	message := buildIMMTestFrame(28, 0, append(header, 0x34, 0x12, 0xfe, 0xff))
-	client.handleMediaMessage(2, message)
+	const cameraSequenceNumber = 51967
+	aLawAudio := []byte{0xd5, 0x55, 0x12, 0x34}
+	for _, cameraMilliseconds := range []uint32{32, 64} {
+		header := make([]byte, 12)
+		header[0] = 0x80
+		header[1] = 8
+		binary.BigEndian.PutUint16(header[2:4], cameraSequenceNumber)
+		binary.BigEndian.PutUint32(header[4:8], cameraMilliseconds)
+		client.handleMediaMessage(2, buildIMMTestFrame(28, 0, append(header, aLawAudio...)))
+	}
 
-	if got == nil {
-		t.Fatal("audio callback was not invoked")
+	if len(forwarded) != 2 {
+		t.Fatalf("forwarded %d audio packets, want 2", len(forwarded))
 	}
-	if got.PayloadType != 97 {
-		t.Fatalf("payload type = %d, want 97", got.PayloadType)
-	}
-	if got.Timestamp != 128 {
-		t.Fatalf("timestamp = %d, want 128", got.Timestamp)
-	}
-	if want := []byte{0x12, 0x34, 0xff, 0xfe}; !bytes.Equal(got.Payload, want) {
-		t.Fatalf("payload = %x, want %x", got.Payload, want)
+	for i, packet := range forwarded {
+		if packet.PayloadType != 8 {
+			t.Fatalf("packet %d: payload type = %d, want 8 (PCMA)", i, packet.PayloadType)
+		}
+		if want := uint32(i+1) * 256; packet.Timestamp != want {
+			t.Fatalf("packet %d: timestamp = %d, want %d (8 samples per camera millisecond)", i, packet.Timestamp, want)
+		}
+		if packet.SequenceNumber != uint16(i) {
+			t.Fatalf("packet %d: sequence number = %d, want %d", i, packet.SequenceNumber, i)
+		}
+		if !bytes.Equal(packet.Payload, aLawAudio) {
+			t.Fatalf("packet %d: payload = %x, want the camera's bytes %x", i, packet.Payload, aLawAudio)
+		}
 	}
 }
 

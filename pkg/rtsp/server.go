@@ -46,6 +46,7 @@ type RTSPClient struct {
 	audioRTCPChannel     byte
 	backAudioRTPChannel  byte
 	backAudioRTCPChannel byte
+	hasBackchannelTrack  bool
 	setupCount           int
 }
 

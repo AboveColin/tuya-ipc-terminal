@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pion "github.com/pion/webrtc/v4"
@@ -46,7 +47,12 @@ type WebRTCBridge struct {
 	// Tuya KCP ICE agent (for hardcoded cameras)
 	tuyaICEAgent      *tuya.TuyaICEAgent
 	tuyaKCPClient     *tuya.TuyaKCPClient
+	talkForwarder     atomic.Pointer[talkForwarder]
 	isHardcodedCamera bool
+
+	// Backchannel packets of a Philips camera that arrived before its speaker
+	// could be reached.
+	backchannelPacketsBeforeConnection atomic.Int64
 
 	// State
 	connected bool
@@ -384,6 +390,9 @@ func (wb *WebRTCBridge) Stop() {
 	if wb.peerConnection != nil {
 		wb.peerConnection.Close()
 	}
+	if talkForwarder := wb.talkForwarder.Swap(nil); talkForwarder != nil {
+		talkForwarder.Close()
+	}
 	if wb.tuyaKCPClient != nil {
 		_ = wb.tuyaKCPClient.Close()
 	}
@@ -414,6 +423,14 @@ func (wb *WebRTCBridge) IsConnected() bool {
 }
 
 func (wb *WebRTCBridge) ForwardBackchannelAudioPacket(packet *rtp.Packet) {
+	if talkForwarder := wb.talkForwarder.Load(); talkForwarder != nil {
+		talkForwarder.ForwardBackchannelAudio(packet)
+		return
+	}
+	if tuya.IsHardcodedDevice(wb.camera.DeviceID) {
+		wb.backchannelPacketsBeforeConnection.Add(1)
+		return
+	}
 	if wb.backchannel != nil {
 		_ = wb.backchannel.WriteRTP(packet)
 	}
@@ -763,6 +780,13 @@ func (wb *WebRTCBridge) startKCPTunnel(iceConn net.Conn) error {
 	// Start the KCP client (performs handshake, then reads media)
 	if err := kcpClient.Start(); err != nil {
 		return fmt.Errorf("failed to start KCP client: %v", err)
+	}
+
+	wb.talkForwarder.Store(newTalkForwarder(kcpClient))
+	if unplayedPacketCount := wb.backchannelPacketsBeforeConnection.Swap(0); unplayedPacketCount > 0 {
+		core.Logger.Warn().Msgf(
+			"%d backchannel audio packets arrived before the camera connection was up and were not played",
+			unplayedPacketCount)
 	}
 
 	core.Logger.Info().Msg("Direct UDP KCP tunnel started successfully, receiving media")

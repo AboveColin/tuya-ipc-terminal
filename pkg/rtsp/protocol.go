@@ -20,6 +20,8 @@ import (
 	"github.com/pion/rtp"
 )
 
+const onvifBackchannelFeatureTag = "www.onvif.org/ver20/backchannel"
+
 type RTSPRequest struct {
 	Method  string
 	URL     string
@@ -176,7 +178,7 @@ func (s *RTSPServer) handleInterleavedRTP(client *RTSPClient) error {
 	}
 
 	// Check if this is backchannel
-	if channel == client.backAudioRTPChannel {
+	if client.hasBackchannelTrack && channel == client.backAudioRTPChannel {
 		// Parse und forward backchannel packet
 		packet := &rtp.Packet{}
 		if err := packet.Unmarshal(data); err != nil {
@@ -287,7 +289,7 @@ func (s *RTSPServer) handleOptions(client *RTSPClient, request *RTSPRequest) {
 
 func (s *RTSPServer) handleDescribe(client *RTSPClient, request *RTSPRequest) {
 	// Generate SDP for the camera stream
-	sdp := s.generateSDP(client.stream.camera, request.URL)
+	sdp := s.generateSDP(client.stream.camera, request.URL, requestsBackchannel(request))
 
 	headers := map[string]string{
 		"CSeq":          strconv.Itoa(request.CSeq),
@@ -362,6 +364,7 @@ func (s *RTSPServer) handleSetup(client *RTSPClient, request *RTSPRequest) {
 		} else if isBackchannel {
 			client.backAudioRTPChannel = rtpChannel
 			client.backAudioRTCPChannel = rtcpChannel
+			client.hasBackchannelTrack = true
 			core.Logger.Trace().Msgf("Setup backchannel track - RTP channel: %d, RTCP channel: %d", rtpChannel, rtcpChannel)
 		}
 
@@ -513,7 +516,23 @@ func (s *RTSPServer) handleUnsupportedMethod(client *RTSPClient, request *RTSPRe
 	sendRTSPResponse(client.conn, 501, "Not Implemented", headers, "")
 }
 
-func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string) string {
+// requestsBackchannel reports whether the client asked for the ONVIF audio
+// backchannel (ONVIF Streaming Specification, section 5.3.1).
+func requestsBackchannel(request *RTSPRequest) bool {
+	for name, value := range request.Headers {
+		if !strings.EqualFold(name, "Require") {
+			continue
+		}
+		for _, featureTag := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(featureTag), onvifBackchannelFeatureTag) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string, clientRequestedBackchannel bool) string {
 	sdp := "v=0\r\n"
 	sdp += fmt.Sprintf("o=- %d %d IN IP4 0.0.0.0\r\n", time.Now().Unix(), time.Now().Unix())
 	sdp += "s=Tuya Camera Stream\r\n"
@@ -575,11 +594,11 @@ func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string) str
 	videoSdp += fmt.Sprintf("a=control:%s/video\r\n", baseURL)
 	videoSdp += "a=recvonly\r\n"
 
-	// PATH-A downstream camera audio is raw 16 kHz mono S16LE. The bridge
-	// converts it to network-order L16 before forwarding RTP.
+	// The Philips camera sends G.711 A-law at 8 kHz (handleMediaMessage in
+	// pkg/tuya/kcp_client.go has the measurement).
 	if tuya.IsHardcodedDevice(camera.DeviceID) {
-		audioSdp += "m=audio 0 RTP/AVP 97\r\n"
-		audioSdp += "a=rtpmap:97 L16/16000/1\r\n"
+		audioSdp += "m=audio 0 RTP/AVP 8\r\n"
+		audioSdp += "a=rtpmap:8 PCMA/8000\r\n"
 	} else if skill != nil && len(skill.Audios) > 0 {
 		audioInfo := skill.Audios[0] // Nehme ersten audio stream
 
@@ -607,6 +626,14 @@ func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string) str
 	backchannelAudio := ""
 	if !tuya.IsHardcodedDevice(camera.DeviceID) {
 		backchannelAudio = audioSdp
+	} else if clientRequestedBackchannel {
+		// The Philips speaker takes G.711 mu-law, whatever the camera's own
+		// audio is. A client that did not ask for the backchannel keeps the
+		// two tracks it had before.
+		backchannelAudio = "m=audio 0 RTP/AVP 0\r\n"
+		backchannelAudio += "a=rtpmap:0 PCMU/8000\r\n"
+	}
+	if backchannelAudio != "" {
 		backchannelAudio += fmt.Sprintf("a=control:%s/backchannel\r\n", baseURL)
 		backchannelAudio += "a=sendonly\r\n"
 	}
