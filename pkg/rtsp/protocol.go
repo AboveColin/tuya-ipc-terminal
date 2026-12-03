@@ -588,11 +588,11 @@ func (s *RTSPServer) generateSDP(camera *storage.CameraInfo, baseURL string, cli
 	videoSdp += fmt.Sprintf("a=control:%s/video\r\n", baseURL)
 	videoSdp += "a=recvonly\r\n"
 
-	// PATH-A downstream camera audio is raw 16 kHz mono S16LE. The bridge
-	// converts it to network-order L16 before forwarding RTP.
+	// The Philips camera sends G.711 A-law at 8 kHz (handleMediaMessage in
+	// pkg/tuya/kcp_client.go has the measurement).
 	if tuya.IsHardcodedDevice(camera.DeviceID) {
-		audioSdp += "m=audio 0 RTP/AVP 97\r\n"
-		audioSdp += "a=rtpmap:97 L16/16000/1\r\n"
+		audioSdp += "m=audio 0 RTP/AVP 8\r\n"
+		audioSdp += "a=rtpmap:8 PCMA/8000\r\n"
 	} else if skill != nil && len(skill.Audios) > 0 {
 		audioInfo := skill.Audios[0] // Nehme ersten audio stream
 

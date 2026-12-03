@@ -60,6 +60,7 @@ type TuyaKCPClient struct {
 	videoTimestampRaw         uint32
 	videoTimestampRTP         uint32
 	videoTimestampRemainder   uint64
+	nextAudioSequenceNumber   uint16
 
 	// Callbacks
 	OnVideoData func(data []byte)
@@ -616,6 +617,11 @@ func (c *TuyaKCPClient) receivePush(conv uint32, frg byte, ts, sn uint32, encryp
 	return nil
 }
 
+const (
+	rtpPayloadTypePCMA        = 8
+	pcmaSamplesPerMillisecond = 8
+)
+
 func (c *TuyaKCPClient) handleMediaMessage(conv uint32, message []byte) {
 	if conv == 0 { // media-start/control replies are authenticated but not media
 		if len(message) >= 20 {
@@ -655,17 +661,18 @@ func (c *TuyaKCPClient) handleMediaMessage(conv uint32, message []byte) {
 			c.OnVideoRTP(packet)
 		}
 	case 2:
-		// PATH-A downstream audio is raw 16 kHz mono S16LE (conv=2), not
-		// G.711. RTP L16 uses signed 16-bit network byte order, so convert each
-		// sample at the RTSP boundary and advertise a dynamic payload type.
-		packet.PayloadType = 97
-		// Philips audio uses a 4 kHz IMM timestamp clock. L16/16000 requires a
-		// 16 kHz RTP clock, so scale it by four (uint32 arithmetic preserves
-		// normal RTP rollover semantics).
-		packet.Timestamp *= 4
-		for i := 0; i+1 < len(packet.Payload); i += 2 {
-			packet.Payload[i], packet.Payload[i+1] = packet.Payload[i+1], packet.Payload[i]
-		}
+		// The camera sends G.711 A-law at 8 kHz: payload type 8 and 256 bytes
+		// per packet, with a timestamp in milliseconds that advances 32 per
+		// packet (577 of 577 steps in three sessions, 2026-12-03). RTP counts
+		// PCMA/8000 in samples, so the timestamp is scaled by 8.
+		packet.PayloadType = rtpPayloadTypePCMA
+		packet.Timestamp *= pcmaSamplesPerMillisecond
+		// The camera's own sequence number does not count packets: in two of
+		// those three sessions it kept one value for up to 256 packets in a
+		// row. The bridge numbers the audio packets itself. KCP delivers them
+		// in order and without gaps.
+		packet.SequenceNumber = c.nextAudioSequenceNumber
+		c.nextAudioSequenceNumber++
 		if c.OnAudioRTP != nil {
 			c.OnAudioRTP(packet)
 		}
