@@ -162,6 +162,29 @@ func TestSendTalkAudioRefusesPastUnacknowledgedLimit(t *testing.T) {
 	}
 }
 
+func TestStartTalkRefusesPastUnacknowledgedCommandLimit(t *testing.T) {
+	c := newTestKCPClient(t)
+	for i := 0; i < controlUnacknowledgedSegmentLimit; i++ {
+		if err := c.StartTalk(); err != nil {
+			t.Fatalf("command %d: %v", i, err)
+		}
+	}
+
+	err := c.StartTalk()
+
+	if err == nil {
+		t.Fatal("a command past the limit was accepted")
+	}
+	for _, want := range []string{"conversation 0", "16 unacknowledged segments", "limit 16"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not name %q", err, want)
+		}
+	}
+	if got := c.TalkSendStatistics().PeakUnacknowledgedCommands; got != controlUnacknowledgedSegmentLimit {
+		t.Fatalf("largest unacknowledged command queue = %d, want %d", got, controlUnacknowledgedSegmentLimit)
+	}
+}
+
 func TestUnacknowledgedSegmentIsRetransmitted(t *testing.T) {
 	c := newTestKCPClient(t)
 	if err := c.SendTalkAudio(make([]byte, TalkAudioFrameLength)); err != nil {

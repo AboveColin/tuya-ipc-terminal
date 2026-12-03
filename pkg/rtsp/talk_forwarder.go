@@ -145,7 +145,7 @@ func (f *talkForwarder) closeSpeakerLocked() {
 	f.isSpeakerOpen = false
 	statistics := f.speaker.TalkSendStatistics()
 	core.Logger.Info().Msgf(
-		"Camera speaker closed after %.1f s: %d frames sent, %d dropped, %d not yet confirmed by the camera, largest unconfirmed queue %d",
+		"Camera speaker closed after %.1f s: %d frames sent, %d dropped, %d not yet confirmed by the camera, largest unconfirmed queue %d frames and %d commands",
 		time.Since(f.speakerOpenedAt).Seconds(), f.sentFrameCount, f.droppedFrameCount,
-		statistics.UnacknowledgedSegments, statistics.PeakUnacknowledged)
+		statistics.UnacknowledgedSegments, statistics.PeakUnacknowledged, statistics.PeakUnacknowledgedCommands)
 }

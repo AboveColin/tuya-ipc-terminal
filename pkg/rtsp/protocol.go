@@ -178,7 +178,7 @@ func (s *RTSPServer) handleInterleavedRTP(client *RTSPClient) error {
 	}
 
 	// Check if this is backchannel
-	if channel == client.backAudioRTPChannel {
+	if client.hasBackchannelTrack && channel == client.backAudioRTPChannel {
 		// Parse und forward backchannel packet
 		packet := &rtp.Packet{}
 		if err := packet.Unmarshal(data); err != nil {
@@ -364,6 +364,7 @@ func (s *RTSPServer) handleSetup(client *RTSPClient, request *RTSPRequest) {
 		} else if isBackchannel {
 			client.backAudioRTPChannel = rtpChannel
 			client.backAudioRTCPChannel = rtcpChannel
+			client.hasBackchannelTrack = true
 			core.Logger.Trace().Msgf("Setup backchannel track - RTP channel: %d, RTCP channel: %d", rtpChannel, rtcpChannel)
 		}
 
@@ -519,8 +520,13 @@ func (s *RTSPServer) handleUnsupportedMethod(client *RTSPClient, request *RTSPRe
 // backchannel (ONVIF Streaming Specification, section 5.3.1).
 func requestsBackchannel(request *RTSPRequest) bool {
 	for name, value := range request.Headers {
-		if strings.EqualFold(name, "Require") && strings.Contains(value, onvifBackchannelFeatureTag) {
-			return true
+		if !strings.EqualFold(name, "Require") {
+			continue
+		}
+		for _, featureTag := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(featureTag), onvifBackchannelFeatureTag) {
+				return true
+			}
 		}
 	}
 	return false

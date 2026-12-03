@@ -65,6 +65,12 @@ const (
 	// 292 frames was 4 segments (2026-12-03). 64 segments is 2.56 s of audio
 	// that the camera has not confirmed.
 	talkUnacknowledgedSegmentLimit = 64
+
+	// Opening and closing the speaker sends 2 commands. The camera acknowledged
+	// each one before the next was sent: the largest unacknowledged queue was 1
+	// command in three sessions that sent 8 commands (2026-12-03). 16 commands
+	// is 8 times opening and closing the speaker without one acknowledgement.
+	controlUnacknowledgedSegmentLimit = 16
 )
 
 // kcpSendChannel holds the segments of one KCP conversation that the camera
@@ -80,11 +86,13 @@ type kcpSentSegment struct {
 	lastSentAt time.Time
 }
 
-// TalkSendStatistics counts the segments of the talk conversation.
+// TalkSendStatistics counts the segments of the talk conversation and the
+// largest queue of commands the camera had not acknowledged.
 type TalkSendStatistics struct {
-	SentSegments           uint32
-	UnacknowledgedSegments int
-	PeakUnacknowledged     int
+	SentSegments               uint32
+	UnacknowledgedSegments     int
+	PeakUnacknowledged         int
+	PeakUnacknowledgedCommands int
 }
 
 // sendChannelLocked returns the send channel of a conversation. The caller
@@ -105,8 +113,8 @@ func (c *TuyaKCPClient) sendChannelLocked(conversation uint32) *kcpSendChannel {
 }
 
 // sendReliable encrypts one message, sends it as a KCP PUSH and keeps it for
-// retransmission until the camera acknowledges it. An unacknowledgedLimit of 0
-// means no limit.
+// retransmission until the camera acknowledges it. It refuses the message when
+// unacknowledgedLimit segments of the conversation are still unacknowledged.
 func (c *TuyaKCPClient) sendReliable(conversation uint32, plaintext []byte, unacknowledgedLimit int) error {
 	encrypted, err := c.encryptSegment(plaintext)
 	if err != nil {
@@ -119,7 +127,7 @@ func (c *TuyaKCPClient) sendReliable(conversation uint32, plaintext []byte, unac
 		return fmt.Errorf("KCP client is not connected")
 	}
 	channel := c.sendChannelLocked(conversation)
-	if unacknowledgedLimit > 0 && len(channel.unacknowledged) >= unacknowledgedLimit {
+	if len(channel.unacknowledged) >= unacknowledgedLimit {
 		c.mu.Unlock()
 		return fmt.Errorf(
 			"KCP conversation %d has %d unacknowledged segments (limit %d): the camera stopped acknowledging",
@@ -220,7 +228,7 @@ func (c *TuyaKCPClient) sendControlCommand(command uint16, payload []byte) (uint
 	binary.LittleEndian.PutUint16(message[12:14], command)
 	binary.LittleEndian.PutUint32(message[16:20], uint32(len(payload)))
 	copy(message[20:], payload)
-	return requestID, c.sendReliable(kcpConversationControl, message, 0)
+	return requestID, c.sendReliable(kcpConversationControl, message, controlUnacknowledgedSegmentLimit)
 }
 
 func (c *TuyaKCPClient) sendTalkOperation(operation uint32) (uint32, error) {
@@ -272,13 +280,14 @@ func (c *TuyaKCPClient) SendTalkAudio(muLawAudio []byte) error {
 func (c *TuyaKCPClient) TalkSendStatistics() TalkSendStatistics {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	channel := c.sendChannels[kcpConversationTalkAudio]
-	if channel == nil {
-		return TalkSendStatistics{}
+	statistics := TalkSendStatistics{}
+	if channel := c.sendChannels[kcpConversationTalkAudio]; channel != nil {
+		statistics.SentSegments = channel.nextSequenceNumber
+		statistics.UnacknowledgedSegments = len(channel.unacknowledged)
+		statistics.PeakUnacknowledged = channel.peakUnacknowledged
 	}
-	return TalkSendStatistics{
-		SentSegments:           channel.nextSequenceNumber,
-		UnacknowledgedSegments: len(channel.unacknowledged),
-		PeakUnacknowledged:     channel.peakUnacknowledged,
+	if channel := c.sendChannels[kcpConversationControl]; channel != nil {
+		statistics.PeakUnacknowledgedCommands = channel.peakUnacknowledged
 	}
+	return statistics
 }

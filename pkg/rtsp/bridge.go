@@ -50,6 +50,10 @@ type WebRTCBridge struct {
 	talkForwarder     atomic.Pointer[talkForwarder]
 	isHardcodedCamera bool
 
+	// Backchannel packets of a Philips camera that arrived before its speaker
+	// could be reached.
+	backchannelPacketsBeforeConnection atomic.Int64
+
 	// State
 	connected bool
 	waiter    utils.Waiter
@@ -423,6 +427,10 @@ func (wb *WebRTCBridge) ForwardBackchannelAudioPacket(packet *rtp.Packet) {
 		talkForwarder.ForwardBackchannelAudio(packet)
 		return
 	}
+	if tuya.IsHardcodedDevice(wb.camera.DeviceID) {
+		wb.backchannelPacketsBeforeConnection.Add(1)
+		return
+	}
 	if wb.backchannel != nil {
 		_ = wb.backchannel.WriteRTP(packet)
 	}
@@ -775,6 +783,11 @@ func (wb *WebRTCBridge) startKCPTunnel(iceConn net.Conn) error {
 	}
 
 	wb.talkForwarder.Store(newTalkForwarder(kcpClient))
+	if unplayedPacketCount := wb.backchannelPacketsBeforeConnection.Swap(0); unplayedPacketCount > 0 {
+		core.Logger.Warn().Msgf(
+			"%d backchannel audio packets arrived before the camera connection was up and were not played",
+			unplayedPacketCount)
+	}
 
 	core.Logger.Info().Msg("Direct UDP KCP tunnel started successfully, receiving media")
 	return nil
