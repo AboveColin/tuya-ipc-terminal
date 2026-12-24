@@ -25,6 +25,9 @@ type RTSPServer struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	running        bool
+	// Other paths that lead to the camera at aliasedPath. See aliases.go.
+	pathAliases map[string]bool
+	aliasedPath string
 }
 
 type RTSPClient struct {
@@ -239,7 +242,7 @@ func (s *RTSPServer) handleConnection(conn net.Conn) {
 	}
 
 	// Find camera
-	camera, user, err := s.findCamera(cameraPath)
+	camera, user, err := s.findCamera(s.resolvePathAlias(cameraPath))
 	if err != nil {
 		core.Logger.Error().Msgf("Error finding camera for path %s: %v", cameraPath, err)
 		sendRTSPResponse(conn, 500, "Internal Server Error", nil, "")
@@ -304,13 +307,13 @@ func (s *RTSPServer) findCamera(path string) (*storage.CameraInfo, *storage.User
 				core.Logger.Info().Msg("🐾 Using hardcoded credentials for Philips Pet Series camera")
 				// Return a dummy user session (not needed for hardcoded camera)
 				dummyUser := &storage.UserSession{
-					Region:   "hardcoded",
-					Email:    "philips@localhost",
-					UserKey:  "philips_hardcoded_user",
+					Region:  "hardcoded",
+					Email:   "philips@localhost",
+					UserKey: "philips_hardcoded_user",
 				}
 				return &camera, dummyUser, nil
 			}
-			
+
 			// Get user for this camera
 			users, err := s.storageManager.ListUsers()
 			if err != nil {
@@ -327,7 +330,6 @@ func (s *RTSPServer) findCamera(path string) (*storage.CameraInfo, *storage.User
 
 	return nil, nil, nil
 }
-
 
 func (s *RTSPServer) getOrCreateStream(camera *storage.CameraInfo, streamResolution string, user *storage.UserSession) (*CameraStream, error) {
 	s.mutex.Lock()
