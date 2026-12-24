@@ -162,6 +162,7 @@ func runStartServer(cmd *cobra.Command, args []string) error {
 
 	// Create and start RTSP server
 	rtspServer = rtsp.NewRTSPServer(port, storageManager)
+	rtspServer.SetPathAliases(rtspPath, os.Getenv("PETSERIES_RTSP_PATH_ALIASES"))
 
 	core.Logger.Info().Msgf("Starting RTSP server on port %d...", port)
 
